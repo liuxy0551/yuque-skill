@@ -375,6 +375,25 @@ def restore_non_bmp(value: str, replacements: dict[str, str]) -> str:
     return result
 
 
+def _is_export_error(content: str) -> bool:
+    # 接口示例本身可能就是 JSON，只对可识别的错误响应回退
+    if not content.startswith("{"):
+        return False
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return False
+    # 日志统计也会有 error 计数，单独的错误信号必须符合错误响应结构
+    error = payload.get("error")
+    if (isinstance(error, (str, dict)) and error
+            and payload.keys() <= {"error", "message", "status", "code", "success", "data"}):
+        return True
+    status = payload.get("status", payload.get("code"))
+    return bool(payload.get("message")) and (
+        payload.get("success") is False or re.fullmatch(r"[45]\d\d", str(status)) is not None
+    )
+
+
 class YuqueClient:
     """Cookie-authenticated Yuque Web API client.
 
@@ -582,6 +601,31 @@ class YuqueClient:
             self._raise_http_error(response)
 
         return self._ensure_json(response)
+
+    def read_markdown(self, url: str) -> str | None:
+        # 导出接口可能返回登录页、错误 JSON 或跳转，均交给原文档 API 判定
+        try:
+            response = self.session.get(
+                self._url(url + "/markdown"),
+                params={"attachment": "true", "latexcode": "true", "anchor": "false",
+                        "linebreak": "false", "useMdai": "true"},
+                timeout=DEFAULT_TIMEOUT,
+                allow_redirects=False,
+            )
+            mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+            if response.status_code != 200 or mime not in {
+                "text/markdown", "text/x-markdown", "text/plain", "application/octet-stream",
+            }:
+                return None
+            body = response.content.decode("utf-8-sig")
+        except (requests.RequestException, UnicodeError):
+            return None
+        content = body.lstrip()
+        if not content or re.match(r"(?i)^(?:<!doctype\s+html|<(?:html|head|body|script)\b)", content):
+            return None
+        if _is_export_error(content):
+            return None
+        return body
 
     def convert(self, source: str, target: str, content: str) -> str:
         """Use Yuque's server-side document converter.
@@ -895,7 +939,141 @@ def get_doc_data(
     return data
 
 
-def read_url(url: str) -> dict[str, Any]:
+def _table_cells(row: dict[str, Any]) -> dict[str, Any]:
+    # data 可能是 JSON 字符串，字段顺序变化不代表单元格有改动
+    cells = row.get("data")
+    if isinstance(cells, str):
+        try:
+            cells = json.loads(cells)
+        except ValueError as exc:
+            raise YuqueError("数据表记录 data 不是有效 JSON") from exc
+    if not isinstance(cells, dict):
+        raise YuqueError("数据表记录缺少有效单元格")
+    return cells
+
+
+def _table_records(client: YuqueClient, doc_id: int, limit: int) -> dict[str, Any]:
+    # 按原始页长度推进 offset，使用 UUID 去重，不依据当前视图或不足一页判断结束
+    records, users = {}, {}
+    offset = pages = 0
+    total = None
+    while True:
+        page = client.request_json(
+            "GET", "/api/tables/records",
+            params={"doc_id": doc_id, "limit": limit, "offset": offset},
+        )
+        pages += 1
+        batch = page.get("data")
+        if not isinstance(batch, list) or not isinstance(page.get("hasMore"), bool):
+            raise YuqueError(f"数据表第 {pages} 页记录或 hasMore 无效，无法确认完整性")
+        if page.get("total") is not None:
+            if total is not None and total != page["total"]:
+                raise YuqueError("数据表分页期间 total 发生变化，请重新读取")
+            total = page["total"]
+        before = len(records)
+        for row in batch:
+            uid = row.get("uuid") if isinstance(row, dict) else None
+            if not isinstance(uid, str) or not uid:
+                raise YuqueError(f"数据表第 {pages} 页缺少有效 UUID")
+            if uid in records:
+                previous = records[uid]
+                if (previous.get("sheet_id") != row.get("sheet_id")
+                        or _table_cells(previous) != _table_cells(row)):
+                    raise YuqueError("数据表重复 UUID 内容冲突，请重新读取")
+            records[uid] = row
+        for user in page.get("users") or []:
+            users[user["id"]] = user
+        offset += len(batch)
+        if before == len(records) and (batch or page["hasMore"]):
+            raise YuqueError(f"数据表第 {pages} 页没有新增记录，分页未前进")
+        if not page["hasMore"]:
+            if total is not None and total != len(records):
+                raise YuqueError("数据表去重后的记录数与 total 不符")
+            return {"records": list(records.values()), "users": list(users.values()),
+                    "pages": pages, "hasMore": page["hasMore"]}
+
+
+def _table_value(column: dict[str, Any], cell: Any) -> Any:
+    # 选项 ID 仅在当前列有效，未知值和链接保留原结构
+    value = cell.get("value", cell) if isinstance(cell, dict) else cell
+    kind = column["type"]
+    if kind in ("select", "multiSelect"):
+        choices = {str(o["id"]): o["value"] for o in column.get("options") or []}
+        if isinstance(value, list):
+            return [choices.get(str(item), item) for item in value]
+        return choices.get(str(value), value)
+    if kind == "date" and isinstance(value, dict):
+        return value.get("text") or value
+    if kind == "mention" and isinstance(value, list):
+        return [(item.get("name") or item) if isinstance(item, dict) else item for item in value]
+    return value
+
+
+_RECORD_METADATA = {"createdAt", "updatedAt", "userId", "modifierId"}
+
+
+class _UnknownColumnError(YuqueError):
+    """记录中出现当前表结构未声明的列"""
+
+
+def _decode_table(schema: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    # 各工作表独立核对列 ID，排除记录自带的系统字段
+    sheets = {sheet["id"]: sheet for sheet in schema["sheet"]}
+    if not sheets or len(sheets) != len(schema["sheet"]):
+        raise YuqueError("工作表为空或 ID 重复")
+    known = {key: _RECORD_METADATA | {col["id"] for col in sheet["columns"]}
+             for key, sheet in sheets.items()}
+    ids = {key: set() for key in sheets}
+    rows = []
+    for row in result["records"]:
+        key = row.get("sheet_id")
+        if key not in sheets:
+            raise YuqueError("记录所属工作表与表结构不一致")
+        ids[key].add(row["uuid"])
+        cells = _table_cells(row)
+        if not cells.keys() <= known[key]:
+            raise _UnknownColumnError("记录包含未知列，无法确认字段完整性，请重新读取")
+        fields = {}
+        for col in sheets[key]["columns"]:
+            name = col["name"]
+            if name in fields:
+                name += f" ({col['id']})"
+            fields[name] = _table_value(col, cells.get(col["id"]))
+        rows.append({"sheet_id": key, "uuid": row["uuid"], "fields": fields})
+
+    stats = []
+    for key, sheet in sheets.items():
+        checked = False
+        # 筛选视图可能保留旧行号，只用未筛选的「全部数据」额外交叉核验
+        for view in sheet.get("views", {}).values():
+            if view.get("name") != "全部数据" or view.get("filter") or "rows" not in view:
+                continue
+            expected = {item["id"] for item in view["rows"]}
+            if expected != ids[key] or len(expected) != view.get("rowCount", len(expected)):
+                raise YuqueError("全部数据视图与记录 UUID 或行数不一致，请重新读取")
+            checked = True
+        stats.append({"sheet_id": key, "columns": len(sheet["columns"]),
+                      "records": len(ids[key]), "all_view_checked": checked})
+    return {**result, "schema": schema, "rows": rows, "sheets": stats}
+
+
+def _read_table(client: YuqueClient, doc_id: int, limit: int) -> dict[str, Any]:
+    params = {"doc_id": doc_id}
+    schema = client.request_json("GET", "/api/tables/table", params=params)["data"]
+    result = _table_records(client, doc_id, limit)
+    try:
+        return _decode_table(schema, result)
+    except _UnknownColumnError:
+        # 分页期间可能新增了列，只刷新一次表结构，按新结构从首行重新核验
+        schema = client.request_json("GET", "/api/tables/table", params=params)["data"]
+        return _decode_table(schema, result)
+
+
+def read_url(
+    url: str, *, output_format: str = "json", force_api: bool = False, page_size: int = 500,
+) -> dict[str, Any]:
+    if page_size < 1:
+        raise YuqueError("表格每页记录数必须大于零")
     info = parse_yuque_url(url)
     client = YuqueClient(info["origin"])
 
@@ -930,6 +1108,13 @@ def read_url(url: str) -> dict[str, Any]:
     if info["type"] == "book":
         raise YuqueError("知识库链接请使用 list 子命令")
 
+    # 仅默认阅读走快捷路径，JSON 和 raw 仍取文档 API 原始响应
+    if output_format == "text" and not force_api:
+        markdown = client.read_markdown(info["url"])
+        if markdown is not None:
+            return {"type": "doc", "url": info["url"], "content_state": "markdown",
+                    "content_available": True, "text": markdown}
+
     book_id = get_book_id(client, info)
     data = get_doc_data(client, info, book_id)
 
@@ -945,14 +1130,21 @@ def read_url(url: str) -> dict[str, Any]:
         or ""
     )
 
-    if content:
+    table = None
+    if output_format != "raw" and (data.get("type") == "Table" or data.get("format") == "laketable"):
+        try:
+            table = _read_table(client, data["id"], page_size)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise YuqueError("数据表接口返回结构异常，无法确认记录完整性") from exc
+        content_state = "table"
+    elif content:
         content_state = "html"
     elif isinstance(lake_body, str) and lake_body.strip():
         content_state = "lake_only"
     else:
         content_state = "not_exposed_or_empty"
 
-    return {
+    result = {
         "type": "doc",
         "url": info["url"],
         "id": data.get("id"),
@@ -970,9 +1162,16 @@ def read_url(url: str) -> dict[str, Any]:
             isinstance(lake_body, str) and lake_body.strip()
         ),
         "content_state": content_state,
-        "text": html_to_text(content),
+        "text": html_to_text(content) if table is None else "",
         "raw": data,
     }
+    if table is not None:
+        result["table"] = table
+        result["content_available"] = True
+        result["text"] = "\n".join(
+            json.dumps(row, ensure_ascii=False) for row in table["rows"]
+        )
+    return result
 
 
 def _safe_search_result_url(
@@ -2469,9 +2668,16 @@ def print_result(value: Any, format_name: str = "json") -> None:
 
     if format_name == "text":
         if isinstance(value, dict) and value.get("type") in {"doc", "note"}:
+            if value.get("content_state") == "markdown":
+                # 重定向到文件时保留导出正文原有的换行
+                print(value["text"], end="")
+                return
             title = value.get("title") or ""
             meta = []
-            if value.get("word_count") is not None:
+            if value.get("content_state") == "table":
+                table = value["table"]
+                meta.append(f'工作表：{len(table["sheets"])}，记录：{len(table["rows"])}，页数：{table["pages"]}')
+            elif value.get("word_count") is not None:
                 meta.append(f'字数：{value["word_count"]}')
             if value.get("updated_at"):
                 meta.append(f'更新时间：{value["updated_at"]}')
@@ -2586,9 +2792,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     read_parser = subparsers.add_parser(
         "read",
-        help="读取文档或笔记",
+        help="读取文档、数据表或笔记，默认优先 Markdown",
     )
     read_parser.add_argument("url")
+    read_parser.add_argument("--api", action="store_true", help="跳过 Markdown 导出，直接读取语雀 API")
+    read_parser.add_argument("--page-size", type=int, default=500, help="数据表每页记录数，默认 500")
     read_parser.add_argument(
         "--format",
         choices=["json", "text", "raw"],
@@ -2737,7 +2945,8 @@ def main() -> int:
             return 0
 
         if args.command == "read":
-            print_result(read_url(args.url), args.format)
+            print_result(read_url(args.url, output_format=args.format, force_api=args.api,
+                                  page_size=args.page_size), args.format)
             return 0
 
         if args.command == "search":

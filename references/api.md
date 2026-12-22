@@ -357,9 +357,28 @@ substring matching. Unicode integrity is enforced using surrogate validation
 and non-BMP token round-trips, including optional HTML conversion.
 
 
-## Read content states
+## 单篇文档与数据表读取
 
-`read --format json` reports `content_state` as `html`, `lake_only`, or `not_exposed_or_empty`. The last value intentionally does not claim that a draft is empty because some enterprise deployments hide unpublished bodies.
+默认 `read` 在去掉查询参数和锚点的文档 URL 下，请求同源 Markdown，不跟随重定向。
+
+```http
+GET /{owner}/{book}/{doc}/markdown?attachment=true&latexcode=true&anchor=false&linebreak=false&useMdai=true
+```
+
+仅在取得有效正文时直接输出。失败时与 `--api`、`--format json`、`--format raw` 一样走原文档接口。raw 保留原始正文输出，不展开表格。
+
+默认或 JSON 模式遇到 `type=Table` 或 `format=laketable` 时，用文档数字 ID 继续请求以下接口。
+
+```http
+GET /api/tables/table?doc_id={id}
+GET /api/tables/records?doc_id={id}&limit=500&offset=0
+```
+
+按每页实际返回条数增加 offset，只有明确收到 `hasMore=false` 才结束。按 UUID 去重，重复记录比较工作表 ID 和解析后的单元格。用 `sheet_id` 匹配工作表和列选项，按需核验 total 和「全部数据」视图的行 ID 集合。JSON 中 `content_state=table`，`table.rows` 为解码结果，`table.records` 保留原始记录。
+
+## 普通文档的正文状态
+
+For ordinary documents, `read --format json` reports `content_state` as `html`, `lake_only`, or `not_exposed_or_empty`. The last value intentionally does not claim that a draft is empty because some enterprise deployments hide unpublished bodies.
 
 ## Shell stdin safety
 

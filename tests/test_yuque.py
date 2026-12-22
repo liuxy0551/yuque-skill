@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import unittest
@@ -793,6 +795,170 @@ class TestBootstrapRedirectSafety(unittest.TestCase):
             token = client.bootstrap(verify_auth=False)
         self.assertEqual(token, "ctoken")
         self.assertEqual(session.get.call_count, 2)
+
+
+class TestReadMarkdown(unittest.TestCase):
+    url = "https://www.yuque.com/team/book/doc"
+
+    def setUp(self):
+        with patch.dict(os.environ, {"YUQUE_SESSION": "test"}):
+            self.client = yuque.YuqueClient("https://www.yuque.com")
+        self.client.session.get = MagicMock()
+        self.client.request_json = MagicMock()
+        self.client.session.get.return_value = MagicMock(
+            status_code=200, headers={"content-type": "text/markdown; charset=utf-8"},
+            content=b"## Title\n\n[link](url)\n",
+        )
+
+    def test_default_cli_only_requests_same_origin_markdown(self):
+        with patch.object(yuque, "YuqueClient", return_value=self.client), \
+             patch.object(yuque.sys, "argv", ["yuque", "read", self.url + "/?x=1#view:a"]), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(yuque.main(), 0)
+        self.assertEqual(out.getvalue(), "## Title\n\n[link](url)\n")
+        self.client.request_json.assert_not_called()
+        self.client.session.get.assert_called_once_with(
+            self.url + "/markdown", timeout=yuque.DEFAULT_TIMEOUT, allow_redirects=False,
+            params={"attachment": "true", "latexcode": "true", "anchor": "false",
+                    "linebreak": "false", "useMdai": "true"},
+        )
+        with self.assertRaises(yuque.YuqueError):
+            self.client.read_markdown("https://other.yuque.com/team/book/doc")
+        self.client.session.get.assert_called_once()
+
+    def test_json_markdown_is_returned_without_api_fallback(self):
+        for body in (b'{"a": 2}\n', b'["a","b"]', b'{"code":200,"message":"ok"}',
+                     b'{"date":"2026-12-22","info":100,"warn":7,"error":3}', b'{"error":3}'):
+            with self.subTest(body=body), patch.object(yuque, "YuqueClient", return_value=self.client):
+                self.client.session.get.return_value.content = body
+                result = yuque.read_url(self.url, output_format="text")
+                self.assertEqual(result["text"], body.decode())
+                self.client.request_json.assert_not_called()
+
+    def test_invalid_export_falls_back_to_doc(self):
+        for status, mime, content in [
+            (404, "text/html", b"missing"), (302, "text/plain", b"redirect"),
+            (200, "text/html", b"login"), (200, "text/plain", b"  <!DOCTYPE html>"),
+            (200, "text/markdown", b" "), (200, "text/plain", b'{"error":"login"}'),
+            (200, "text/markdown", b'{"status":403,"message":"denied"}'),
+            (200, "application/octet-stream", b"\xff"),
+        ]:
+            with self.subTest(status=status, mime=mime, content=content), \
+                 patch.object(yuque, "YuqueClient", return_value=self.client), \
+                 patch.object(yuque, "get_book_id", return_value=1):
+                self.client.session.get.return_value = MagicMock(
+                    status_code=status, headers={"content-type": mime}, content=content)
+                self.client.request_json.return_value = {"data": {"content": "<p>fallback</p>"}}
+                result = yuque.read_url(self.url, output_format="text")
+                self.assertEqual(result["text"], "fallback")
+
+    def test_api_formats_and_notes_bypass_markdown(self):
+        doc = {"title": "原题", "draft_version": 7, "content": "<p>正文</p>"}
+        self.client.request_json.return_value = {"data": doc}
+        with patch.object(yuque, "YuqueClient", return_value=self.client), \
+             patch.object(yuque, "get_book_id", return_value=1):
+            for fmt in ("raw", "json", "text"):
+                result = yuque.read_url(self.url, output_format=fmt, force_api=fmt == "text")
+                self.assertEqual(result["raw"], doc)
+                self.assertEqual(result["draft_version"], 7)
+                self.assertEqual(result["text"], "正文")
+            note = yuque.read_url("https://www.yuque.com/team/notes/1", output_format="text")
+            self.assertEqual(note["type"], "note")
+        self.client.session.get.assert_not_called()
+
+
+class TestReadTable(unittest.TestCase):
+    url = "https://www.yuque.com/team/book/doc#view:filtered"
+
+    def setUp(self):
+        self.doc = {"id": 21, "format": "laketable", "content": '{"sheet":[]}'}
+        self.sheet = {
+            "id": "s", "columns": [
+                {"id": "a", "name": "状态", "type": "select", "options": [{"id": "1", "value": "完成"}]},
+                {"id": "b", "name": "版本", "type": "multiSelect", "options": [{"id": "1", "value": "v1"}]},
+                {"id": "c", "name": "时间", "type": "date"},
+                {"id": "d", "name": "人员", "type": "mention"},
+                {"id": "e", "name": "链接", "type": "link"},
+            ],
+            "views": {"all": {"name": "全部数据", "rows": [{"id": "x"}, {"id": "y"}], "rowCount": 2},
+                      "filtered": {"name": "筛选", "rows": [{"id": "old"}]}},
+        }
+        self.row = {"uuid": "x", "sheet_id": "s", "data": json.dumps({
+            "a": {"value": "1"}, "b": {"value": ["1", "unknown"]},
+            "c": {"value": {"text": "2026-10-01"}}, "d": {"value": [{"name": "张三"}]},
+            "e": {"value": {"src": "https://example.org"}},
+        })}
+        self.empty = {"uuid": "y", "sheet_id": "s", "data": {}}
+        self.client = MagicMock()
+        self.client.read_markdown.return_value = None
+
+    def read(self, *responses, fmt="json"):
+        self.client.request_json.side_effect = [{"data": self.doc}, *responses]
+        with patch.object(yuque, "YuqueClient", return_value=self.client), \
+             patch.object(yuque, "get_book_id", return_value=1):
+            return yuque.read_url(self.url, output_format=fmt, page_size=2)
+
+    def test_pages_cross_check_and_decode(self):
+        duplicate = dict(self.row, data=dict(reversed(list(json.loads(self.row["data"]).items()))))
+        result = self.read(
+            {"data": {"sheet": [self.sheet, {"id": "other", "columns": []}]}},
+            {"data": [self.row, self.empty], "hasMore": True, "users": [{"id": 1}]},
+            {"data": [duplicate, dict(self.empty, uuid="z", sheet_id="other")], "hasMore": False},
+        )
+        self.assertEqual(result["content_state"], "table")
+        self.assertEqual(result["raw"], self.doc)
+        self.client.read_markdown.assert_not_called()
+        table = result["table"]
+        self.assertEqual(table["pages"], 2)
+        self.assertEqual(table["users"], [{"id": 1}])
+        self.assertEqual(len(table["records"]), 3)
+        self.assertEqual([s["records"] for s in table["sheets"]], [2, 1])
+        self.assertTrue(table["sheets"][0]["all_view_checked"])
+        self.assertEqual(table["rows"][0]["fields"], {
+            "状态": "完成", "版本": ["v1", "unknown"], "时间": "2026-10-01",
+            "人员": ["张三"], "链接": {"src": "https://example.org"},
+        })
+        self.assertIsNone(table["rows"][1]["fields"]["状态"])
+        self.client.request_json.assert_called_with(
+            "GET", "/api/tables/records", params={"doc_id": 21, "offset": 2, "limit": 2})
+
+    def test_refresh_unknown_columns_once_and_keep_new_schema(self):
+        old = {"data": {"sheet": [dict(self.sheet, columns=self.sheet["columns"][1:])]}}
+        new = {"data": {"sheet": [self.sheet]}}
+        cells = dict(json.loads(self.row["data"]), userId=1, modifierId=2, createdAt="a", updatedAt="b")
+        page = {"data": [self.empty, dict(self.row, data=cells)], "hasMore": False}
+        result = self.read(old, page, new)["table"]
+        self.assertEqual(result["schema"], new["data"])
+        self.assertEqual([row["fields"]["状态"] for row in result["rows"]], [None, "完成"])
+        self.client.request_json.assert_called_with("GET", "/api/tables/table", params={"doc_id": 21})
+        with self.assertRaisesRegex(yuque.YuqueError, "未知列"):
+            self.read(old, page, old)
+
+    def test_default_fallback_and_raw_compatibility(self):
+        self.doc.pop("format")
+        self.doc["type"] = "Table"
+        result = self.read({"data": {"sheet": [self.sheet]}},
+                           {"data": [self.row, self.empty], "hasMore": False}, fmt="text")
+        self.assertEqual([json.loads(line)["uuid"] for line in result["text"].splitlines()], ["x", "y"])
+        self.client.read_markdown.assert_called_once()
+        raw = self.read(fmt="raw")
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            yuque.print_result(raw, "raw")
+        self.assertEqual(out.getvalue().strip(), self.doc["content"])
+
+    def test_partial_or_inconsistent_results_are_rejected(self):
+        first = {"data": [self.row], "hasMore": True}
+        for pages in [
+            [{"data": [self.row]}], [{"data": [], "hasMore": True}],
+            [first, first], [first, {"data": [dict(self.row, data={})], "hasMore": False}],
+            [{"data": [self.row], "hasMore": False}],
+            [{"data": [self.row, self.empty], "hasMore": False, "total": 3}],
+            [{"data": [dict(self.row, sheet_id="unknown")], "hasMore": False}],
+            [{"data": [dict(self.row, uuid="")], "hasMore": False}],
+            [first, yuque.YuqueError("请求失败")],
+        ]:
+            with self.subTest(pages=pages), self.assertRaises(yuque.YuqueError):
+                self.read({"data": {"sheet": [self.sheet]}}, *pages)
 
 
 class TestReadAndListCompatibility(unittest.TestCase):

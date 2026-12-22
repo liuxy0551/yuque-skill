@@ -9,7 +9,7 @@
 ## ✨ 核心特性
 
 - 🔍 **精准搜索**：支持“与我相关”、整个组织、指定团队、指定知识库等全维度检索
-- 📖 **文档读取**：纯文本阅读或 JSON 结构化提取（支持普通文档与小记）
+- 📖 **文档读取**：普通文档优先读取 Markdown，支持笔记、数据表完整记录和 JSON 结构化提取
 - 🗂️ **目录树解析**：完整获取知识库层级目录（包含分组 `TITLE` 与文档 `DOC`）
 - ✍️ **文档创建与更新**：本地 Markdown 直接由语雀服务端转 Lake 格式，支持草稿保存与显式发布
 - 📦 **知识库批量导出**：一键导出整库文档为本地 Markdown 树，支持目录还原、自动重名消歧与断点续传
@@ -70,8 +70,11 @@ python3 scripts/yuque.py search "https://your-team.yuque.com/team/book" "关键�
 ### 读取文档与目录
 
 ```bash
-# 读取文档为纯文本（添加 --format json 获取元数据与原始内容）
+# 优先获取 Markdown，导出不可用时自动回退文档 API。加 --api 可直接读取 API
 python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/doc-slug"
+
+# JSON 保留文档元数据和原始内容，数据表另含 table.rows 和 table.records
+python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/table-slug" --format json --page-size 500
 
 # 查看知识库目录树（包含分组与文档）
 python3 scripts/yuque.py toc "https://your-team.yuque.com/team/book"

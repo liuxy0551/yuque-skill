@@ -1,6 +1,6 @@
 ---
 name: yuque-skill
-description: 当用户需要搜索语雀内容，或提供语雀链接并需要读取、总结、提取、核对、创建、更新、发布语雀文档，或批量导出知识库文档为 Markdown 时使用。通过普通 `_yuque_session` 登录态访问语雀 Web API，目标实例直接从语雀 URL 识别；不依赖 VIP Token、官方 MCP、Playwright 或 Chromium。
+description: 当用户需要搜索语雀内容，或提供语雀链接并需要读取、总结、提取、核对语雀文档与数据表完整记录，创建、更新、发布语雀文档，或批量导出知识库文档为 Markdown 时使用。通过普通 `_yuque_session` 登录态访问语雀 Web API，目标实例直接从语雀 URL 识别；不依赖 VIP Token、官方 MCP、Playwright 或 Chromium。
 ---
 
 # Yuque Skill
@@ -187,13 +187,28 @@ python3 scripts/yuque.py check --host "https://dtstack.yuque.com" --file "<markd
 python3 scripts/yuque.py read "<url>"
 ```
 
-默认输出适合阅读的纯文本。
-
-需要结构化字段：
+默认优先读取 Markdown。导出失败、空正文、重定向、登录页或错误 JSON 会回退到文档 API。笔记直接走笔记接口。Markdown 可能不含文档标题、更新时间和图片 OCR，需要这些信息时读 JSON。内嵌链接不代表已取得关联文档或表格的内容。
 
 ```bash
+# 跳过导出，普通文档按原有纯文本方式读取
+python3 scripts/yuque.py read "<url>" --api
+
+# 元数据、原始响应和结构化字段
 python3 scripts/yuque.py read "<url>" --format json
+
+# 仅取原始正文，数据表在此模式下只返回原始表定义
+python3 scripts/yuque.py read "<url>" --format raw
 ```
+
+### 数据表
+
+已知是数据表时可直接用 `read "<url>" --api`。默认和 JSON 模式识别到 `Table` 或 `laketable` 后都会读取全部工作表。即使链接带 `#view:…`，也先取全表。用户要求指定视图时再核对筛选条件。
+
+- 默认显示工作表数、记录数、页数和逐行 JSON。保留未填完整的行，按工作表分别解析单选、多选、日期、人员和链接。
+- `--format json` 保留原文档字段和 `raw`，另提供 `table.rows`（按列名解析）、`table.records`（原始记录）、`table.schema`（表结构）、`table.users`、`table.pages`、`table.hasMore` 和 `table.sheets`（分表统计）。需要精确核对时对照原始记录及列选项。
+- 每页默认请求 500 条，可用 `--page-size 10` 调整。脚本按照接口的 `hasMore` 分页，按 UUID 去重，遇到未筛选且带行 ID 的「全部数据」视图时交叉核验。`all_view_checked=false` 表示该工作表没有做视图核验。
+- 排除系统字段后，若记录中有表结构未声明的列 ID，脚本会刷新一次表结构并重新解析所有已读记录。仍有未知列时停止，不输出解析结果。
+- 分页中断、同一 UUID 内容冲突、页码不前进或记录核验失败时，报告读取未完成。不要用文档字数、表定义或筛选视图行数代替记录数。
 
 列出知识库：
 
@@ -476,6 +491,6 @@ v1 优先保证标准 Markdown 文本、标题、列表、代码块和引用。
 ## 输出
 
 - 搜索默认输出标题、同源 URL 与去除高亮标签后的摘要；需要结构化字段时使用 `--format json`。
-- 读取默认给纯文本与必要摘要。
+- 读取按用户需要提供摘要或原文，数据表说明记录数和筛选范围。
 - 技术/需求文档按原结构整理，不补造缺失信息。
 - 创建/更新成功后返回最终 URL，并明确是草稿还是已发布。
