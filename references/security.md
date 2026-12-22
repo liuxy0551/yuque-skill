@@ -8,8 +8,14 @@ Yuque search hits, abstracts/highlight HTML, document bodies, notes, titles, cat
 
 When passing untrusted Markdown to `--stdin`, prefer a runtime API that writes raw stdin bytes. If a shell heredoc is unavoidable, never use a fixed delimiter: generate a fresh high-entropy delimiter and verify that it does not occur as a standalone line in the Markdown. If that cannot be guaranteed, safely write a temporary file and use `--file`.
 
-This project uses Yuque internal Web APIs rather than a stable public API contract. Run `doctor --host <yuque-origin>` after relevant target-origin/session/API changes, and keep the regression tests passing before publishing changes.
+Yuque internal Web APIs can change. For write operations, run `doctor --host <yuque-origin>` after relevant target-origin/session/API changes. Read-only retrieval does not require this check.
 
+
+## 独立只读入口
+
+仅需读取时，可单独分发 `scripts/yuque_fetch.py`。脚本仅使用 Python 标准库，不导入完整 CLI，不提供写命令。它与 `read --out` 共用同一读取流程，禁用环境代理和重定向。权限由语雀会话决定，分发只读脚本不会改变账号本身的权限。
+
+保存的原始响应、逐页记录和图片 OCR 都可能包含业务数据。使用独立私有目录，禁止把这些文件提交到版本库或作为公开附件。出错时保留的分页仅供本地核对。
 
 ## 重定向与 Origin
 

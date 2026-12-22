@@ -2,7 +2,7 @@
 
 基于普通浏览器登录 Session 访问语雀 Web 内部接口的 CLI 工具与 Agent Skill。
 
-免语雀 VIP Token，免官方 MCP，**无需 Chromium / Playwright**，仅依赖轻量级 `requests`。
+免语雀 VIP Token，免官方 MCP，**无需 Chromium / Playwright**，只读获取文档和数据表无需安装第三方库。
 
 ---
 
@@ -21,7 +21,7 @@
 
 ### 1. 环境准备
 
-Python 3.10+，除原生标准库外仅依赖 `requests`（若环境已安装则无需任何操作）：
+使用 Python 3.10+。`read`、`list`、`toc` 和 `yuque_fetch.py` 可仅用标准库运行。搜索、写入、诊断和批量导出需要安装 `requests`。
 
 ```bash
 pip install -r scripts/requirements.txt  # 或 pip install requests
@@ -79,6 +79,23 @@ python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/table-slug"
 # 查看知识库目录树（包含分组与文档）
 python3 scripts/yuque.py toc "https://your-team.yuque.com/team/book"
 ```
+
+### 只读获取和保存原始分页
+
+```bash
+# 自动创建私有临时目录，返回含 directory 和 mode 的 JSON 摘要
+python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/doc-slug" --out
+
+# 表格每页单独保存，校验通过后生成 records.json 和 rows.json
+python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/table-slug" --api --out ./table-data
+
+# 仅分发这一个脚本即可提供只读能力
+python3 scripts/yuque_fetch.py "https://your-team.yuque.com/team/book/doc-slug" --api
+```
+
+`--out` 和 `--format` 互斥。保存位置可以是新目录或权限 0700 的空目录。原始文件权限为 0600。普通文档默认保存 Markdown，使用 `--api` 保留原始响应和图片卡片中的已有 OCR。详见 [读取说明](SKILL.md#保存原始数据和只读运行)。
+
+从 `yuque-reader` 迁移时，将脚本路径换成本仓库的 `scripts/yuque_fetch.py` 即可。完整 CLI 与批量导出需保留同目录下的只读脚本。
 
 ### 批量导出知识库
 

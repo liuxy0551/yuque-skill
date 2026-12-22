@@ -1,6 +1,6 @@
 ---
 name: yuque-skill
-description: 当用户需要搜索语雀内容，或提供语雀链接并需要读取、总结、提取、核对语雀文档与数据表完整记录，创建、更新、发布语雀文档，或批量导出知识库文档为 Markdown 时使用。通过普通 `_yuque_session` 登录态访问语雀 Web API，目标实例直接从语雀 URL 识别；不依赖 VIP Token、官方 MCP、Playwright 或 Chromium。
+description: 当用户需要搜索语雀内容，或提供语雀链接并需要读取、总结、提取、核对语雀文档、笔记、图片 OCR 与数据表完整记录，保存原始分页，创建、更新、发布语雀文档，或批量导出知识库文档为 Markdown 时使用。通过普通 `_yuque_session` 登录态访问语雀 Web API，目标实例直接从语雀 URL 识别；不依赖 VIP Token、官方 MCP、Playwright 或 Chromium。
 ---
 
 # Yuque Skill
@@ -17,7 +17,7 @@ python3 scripts/yuque.py <command> ...
 python3 scripts/export_yuque_book.py --book-url <url> --out <dir>
 ```
 
-环境依赖：Python 3.10+，除标准库外仅依赖 `requests`（若未安装可执行 `pip install -r scripts/requirements.txt`）。
+使用 Python 3.10+。`read`、`list`、`toc` 和独立只读脚本可仅用标准库运行。搜索、批量导出、诊断和写入需要 `requests`，可执行 `pip install -r scripts/requirements.txt`。完整 CLI 需保留同目录下的 `yuque_fetch.py`。
 
 ## 命令执行原则
 
@@ -26,7 +26,7 @@ python3 scripts/export_yuque_book.py --book-url <url> --out <dir>
 固定映射：
 
 - 搜索 → `search`
-- 读取 → `read`
+- 阅读正文 → `read`，保留原始数据或逐页核对 → `read "<url>" --out`，限定只读工具 → [yuque_fetch.py](scripts/yuque_fetch.py)
 - 列出知识库 → `list`
 - 目录树 → `toc`
 - 批量导出知识库 → `scripts/export_yuque_book.py`
@@ -110,7 +110,7 @@ export YUQUE_SESSION="<your _yuque_session value>"
 
 脚本把 `_yuque_session` Cookie 只绑定到该目标 hostname，并把后续 HTTP 请求锁定到同一个 exact origin。正文中的外链不能改变请求 origin。
 
-首次使用写入能力、`YUQUE_SESSION` / 目标语雀实例发生变化，或接口返回认证/CSRF 异常时执行：
+只读获取无需 `doctor`。限定只读时，认证失败请检查本机登录态和链接权限，不使用转换或写入命令。首次使用写入能力、写入时切换会话或实例，或写入遇到认证/CSRF 异常时执行：
 
 ```bash
 python3 scripts/yuque.py doctor --host "https://dtstack.yuque.com"
@@ -200,6 +200,31 @@ python3 scripts/yuque.py read "<url>" --format json
 python3 scripts/yuque.py read "<url>" --format raw
 ```
 
+### 保存原始数据和只读运行
+
+```bash
+# 自动创建私有临时目录，输出 JSON 摘要
+python3 scripts/yuque.py read "<url>" --out
+
+# 需要标题、图片 OCR、Lake 卡片或已知是数据表时直接走 API
+python3 scripts/yuque.py read "<url>" --api --out "<新目录>"
+
+# 可单独分发的只读入口，兼容原 yuque-reader 命令
+python3 scripts/yuque_fetch.py "<url>" --api --page-size 500
+```
+
+`--out` 与 `--format` 互斥。独立脚本默认保存文件，支持 `--out DIR`，仅向同源语雀发送 GET 请求。指定目录必须是新目录或权限 0700 的空目录。每个链接单独执行，目录和文件权限分别为 0700、0600。成功后按摘要的 `directory` 和 `mode` 读取实际内容再回答，不把摘要当成正文。
+
+| mode | 文件和用途 |
+|---|---|
+| markdown | `document.md` 为导出原文，首个章节名可能与原始文档标题不同 |
+| document | `document.json` 为完整 API 响应，标题和更新时间读取 `.data`，正文优先读取 `.data.content` |
+| table | `document.json`、`table.json`、`page-N.json`、`records.json` 和 `rows.json`，具体字段见下文 |
+| book | `book.json` 为目录接口前 100 项的原始响应，更多文档使用 `list`，目录树使用 `toc` |
+| note | `note.json` 为完整笔记响应 |
+
+文档 API 或笔记中有可解析的 Lake 图片卡片时另存 `images.json`。按需读取 `src`、`search` 和 `ocrLocations[].text`。仅提取语雀已有的 OCR，不下载图片、不执行外部识别。未提供 OCR 时不要推断图片内容。
+
 ### 数据表
 
 已知是数据表时可直接用 `read "<url>" --api`。默认和 JSON 模式识别到 `Table` 或 `laketable` 后都会读取全部工作表。即使链接带 `#view:…`，也先取全表。用户要求指定视图时再核对筛选条件。
@@ -209,6 +234,8 @@ python3 scripts/yuque.py read "<url>" --format raw
 - 每页默认请求 500 条，可用 `--page-size 10` 调整。脚本按照接口的 `hasMore` 分页，按 UUID 去重，遇到未筛选且带行 ID 的「全部数据」视图时交叉核验。`all_view_checked=false` 表示该工作表没有做视图核验。
 - 排除系统字段后，若记录中有表结构未声明的列 ID，脚本会刷新一次表结构并重新解析所有已读记录。仍有未知列时停止，不输出解析结果。
 - 分页中断、同一 UUID 内容冲突、页码不前进或记录核验失败时，报告读取未完成。不要用文档字数、表定义或筛选视图行数代替记录数。
+
+使用 `--out` 时，`table.json` 保留 `.data.sheet`，`page-1.json` 起逐页保存原始响应。刷新表结构时另存首次响应 `table-original.json`。完整校验通过后，`records.json` 包含合并去重的 `data`、`users` 和最终 `hasMore`，`rows.json` 是包含 `sheet_id`、`uuid`、`fields` 的数组。核对精确字段时使用原始数据，季度报告脚本的 `--source` 依次传入 `table.json` 和 `records.json`。失败时仅用已保存的响应排查，不把部分分页当作全表。
 
 列出知识库：
 

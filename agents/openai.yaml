@@ -1,4 +1,4 @@
 interface:
   display_name: "Yuque Skill"
-  short_description: "Search, read, write, and batch export Yuque docs with cookie-authenticated Web APIs"
-  default_prompt: "Use the existing yuque.py CLI commands directly for Yuque search/read/write tasks; do not re-probe or guess Web API endpoints unless the CLI fails and the user is debugging the skill."
+  short_description: "语雀搜索、只读获取、表格分页保存、图片 OCR 提取、文档写入与批量导出"
+  default_prompt: "用 $yuque-skill 的现有命令读取语雀内容，需要保留表格原始分页时使用 read --out。"

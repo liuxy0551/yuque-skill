@@ -6,7 +6,6 @@ import argparse
 import html
 import json
 import re
-import os
 import secrets
 import string
 import sys
@@ -16,22 +15,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
-import requests
+try:
+    import requests
+except ModuleNotFoundError as exc:
+    if exc.name != "requests":
+        raise
+    requests = None
+
+# 同时支持直接执行、python -m 和外部按文件路径加载
+if sys.path[:1] != [str(Path(__file__).resolve().parent)]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from yuque_fetch import (
+    MARKDOWN_OPTIONS, ReadClient, YuqueError, YuqueHttpError,
+    _normalize_yuque_origin, _read_table, clean_url, decode_markdown, get_book_id,
+    get_session_value, parse_yuque_url, run_fetch, same_origin, unwrap_data, validate_read_identity,
+)
 
 
 DEFAULT_TIMEOUT = 30
-
-
-class YuqueError(RuntimeError):
-    pass
-
-
-class YuqueHttpError(YuqueError):
-    """HTTP-layer Yuque error with a machine-readable status code."""
-
-    def __init__(self, status_code: int, message: str) -> None:
-        super().__init__(message)
-        self.status_code = int(status_code)
 
 
 class TextExtractor(HTMLParser):
@@ -73,144 +75,6 @@ def html_to_text(value: str) -> str:
     parser = TextExtractor()
     parser.feed(value or "")
     return parser.text()
-
-
-def get_session_value() -> str:
-    value = os.getenv("YUQUE_SESSION", "").strip()
-    if not value:
-        raise YuqueError(
-            '缺少环境变量 YUQUE_SESSION，请先执行 '
-            'export YUQUE_SESSION="<your _yuque_session value>"'
-        )
-    return value
-
-
-def _normalize_yuque_origin(value: str) -> str:
-    """Validate a Yuque HTTPS origin without relying on environment config."""
-    value = value.strip().rstrip("/")
-    if not value:
-        raise YuqueError("语雀 Host 不能为空")
-
-    parsed = urlparse(value)
-    if parsed.scheme != "https":
-        raise YuqueError(f"语雀 Host 必须使用 HTTPS: {value!r}")
-
-    if (
-        not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.path not in {"", "/"}
-        or parsed.params
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise YuqueError(
-            "语雀 Host 必须是纯站点根地址，例如 "
-            "https://dtstack.yuque.com"
-        )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise YuqueError(f"非法语雀 Host 端口: {value!r}") from exc
-
-    if port not in {None, 443}:
-        raise YuqueError("语雀 Host 不允许自定义端口，仅允许 HTTPS 443")
-
-    hostname = parsed.hostname.lower().rstrip(".")
-    if hostname == "yuque.com":
-        hostname = "www.yuque.com"
-
-    if hostname != "yuque.com" and not hostname.endswith(".yuque.com"):
-        raise YuqueError(
-            f"只允许 yuque.com 或其子域名，当前 Host: {hostname!r}"
-        )
-
-    return f"https://{hostname}"
-
-
-def same_origin(url: str, origin: str) -> bool:
-    a = urlparse(url)
-    b = urlparse(origin)
-    return (
-        a.scheme.lower() == b.scheme.lower()
-        and (a.hostname or "").lower().rstrip(".")
-        == (b.hostname or "").lower().rstrip(".")
-        and (a.port or 443) == (b.port or 443)
-    )
-
-
-def clean_url(url: str) -> str:
-    """Validate an absolute Yuque URL and canonicalize its origin."""
-    value = url.strip()
-    if not value:
-        raise YuqueError("语雀 URL 不能为空")
-
-    if value.startswith("/") or "://" not in value:
-        raise YuqueError(
-            "必须提供完整 HTTPS 语雀 URL，例如 "
-            "https://dtstack.yuque.com/team/book/doc"
-        )
-
-    parsed = urlparse(value)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise YuqueError(f"非法语雀 URL: {url}")
-
-    if parsed.username or parsed.password:
-        raise YuqueError("语雀 URL 不允许包含用户名或密码")
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise YuqueError(f"非法语雀 URL 端口: {url!r}") from exc
-
-    if port not in {None, 443}:
-        raise YuqueError("语雀 URL 不允许自定义端口，仅允许 HTTPS 443")
-
-    hostname = parsed.hostname.lower().rstrip(".")
-    if hostname == "yuque.com":
-        hostname = "www.yuque.com"
-
-    if hostname != "yuque.com" and not hostname.endswith(".yuque.com"):
-        raise YuqueError(
-            f"只允许 yuque.com 或其子域名，当前地址: {hostname!r}"
-        )
-
-    path = parsed.path.rstrip("/")
-    return urlunparse(("https", hostname, path, "", "", ""))
-
-
-def parse_yuque_url(url: str) -> dict[str, Any]:
-    url = clean_url(url)
-    parsed = urlparse(url)
-    parts = [part for part in parsed.path.split("/") if part]
-
-    if len(parts) < 2:
-        raise YuqueError(f"语雀链接路径不足: {url}")
-
-    user = parts[0]
-    book = parts[1]
-
-    if book == "notes":
-        if len(parts) < 3:
-            raise YuqueError("笔记链接缺少 note_id")
-        return {
-            "type": "note",
-            "url": url,
-            "origin": f"{parsed.scheme}://{parsed.netloc}",
-            "user": user,
-            "book": "notes",
-            "doc": parts[2],
-        }
-
-    return {
-        "type": "book" if len(parts) == 2 else "doc",
-        "url": url,
-        "origin": f"{parsed.scheme}://{parsed.netloc}",
-        "user": user,
-        "book": book,
-        "doc": parts[2] if len(parts) > 2 else None,
-    }
 
 
 SEARCH_SCOPE_CHOICES = ("related", "organization", "group", "book")
@@ -286,13 +150,6 @@ def parse_search_scope_url(
         "scope": internal_scope,
         "target_url": target_url,
     }
-
-
-def unwrap_data(value: Any) -> Any:
-    if isinstance(value, dict) and "data" in value:
-        return value["data"]
-    return value
-
 
 
 def find_surrogates(value: str) -> list[tuple[int, int]]:
@@ -375,25 +232,6 @@ def restore_non_bmp(value: str, replacements: dict[str, str]) -> str:
     return result
 
 
-def _is_export_error(content: str) -> bool:
-    # 接口示例本身可能就是 JSON，只对可识别的错误响应回退
-    if not content.startswith("{"):
-        return False
-    try:
-        payload = json.loads(content)
-    except ValueError:
-        return False
-    # 日志统计也会有 error 计数，单独的错误信号必须符合错误响应结构
-    error = payload.get("error")
-    if (isinstance(error, (str, dict)) and error
-            and payload.keys() <= {"error", "message", "status", "code", "success", "data"}):
-        return True
-    status = payload.get("status", payload.get("code"))
-    return bool(payload.get("message")) and (
-        payload.get("success") is False or re.fullmatch(r"[45]\d\d", str(status)) is not None
-    )
-
-
 class YuqueClient:
     """Cookie-authenticated Yuque Web API client.
 
@@ -407,6 +245,8 @@ class YuqueClient:
         parsed = urlparse(self.origin)
         self.hostname = parsed.hostname or ""
 
+        if requests is None:
+            raise YuqueError("此命令需要 requests，请安装 scripts/requirements.txt 中的依赖")
         self.session = requests.Session()
 
         # Do not inherit HTTP(S)_PROXY / ALL_PROXY from the shell.
@@ -607,25 +447,13 @@ class YuqueClient:
         try:
             response = self.session.get(
                 self._url(url + "/markdown"),
-                params={"attachment": "true", "latexcode": "true", "anchor": "false",
-                        "linebreak": "false", "useMdai": "true"},
+                params=MARKDOWN_OPTIONS,
                 timeout=DEFAULT_TIMEOUT,
                 allow_redirects=False,
             )
-            mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
-            if response.status_code != 200 or mime not in {
-                "text/markdown", "text/x-markdown", "text/plain", "application/octet-stream",
-            }:
-                return None
-            body = response.content.decode("utf-8-sig")
-        except (requests.RequestException, UnicodeError):
+        except requests.RequestException:
             return None
-        content = body.lstrip()
-        if not content or re.match(r"(?i)^(?:<!doctype\s+html|<(?:html|head|body|script)\b)", content):
-            return None
-        if _is_export_error(content):
-            return None
-        return body
+        return decode_markdown(response.status_code, response.headers.get("content-type", ""), response.content)
 
     def convert(self, source: str, target: str, content: str) -> str:
         """Use Yuque's server-side document converter.
@@ -741,181 +569,6 @@ class YuqueClient:
         }
 
 
-def _book_identity_candidates(
-    book: dict[str, Any],
-) -> tuple[set[str], set[str]]:
-    """Return full namespaces and owner slugs exposed by a book payload."""
-    namespaces: set[str] = set()
-    owners: set[str] = set()
-
-    namespace = book.get("namespace")
-    if isinstance(namespace, str) and namespace.strip():
-        normalized = namespace.strip().strip("/")
-        namespaces.add(normalized)
-        if "/" in normalized:
-            owners.add(normalized.rsplit("/", 1)[0])
-
-    for key in ("user", "owner", "group", "organization"):
-        entity = book.get(key)
-        if not isinstance(entity, dict):
-            continue
-        for field in ("login", "slug"):
-            value = entity.get(field)
-            if isinstance(value, str) and value.strip():
-                owners.add(value.strip().strip("/"))
-
-    return namespaces, owners
-
-
-def _book_identity_match(
-    book: dict[str, Any],
-    requested_owner: str,
-    requested_namespace: str,
-) -> str:
-    """Return exact / owner / mismatch / unknown for one book object.
-
-    A concrete namespace is authoritative. Owner metadata is used only
-    when the payload does not expose a namespace.
-    """
-    namespaces, owners = _book_identity_candidates(book)
-
-    if namespaces:
-        return "exact" if requested_namespace in namespaces else "mismatch"
-
-    if owners:
-        return "owner" if requested_owner in owners else "mismatch"
-
-    return "unknown"
-
-
-def _fetch_book_detail(
-    client: YuqueClient,
-    book_id: int,
-) -> dict[str, Any] | None:
-    """Fetch richer identity metadata for strict write-target validation."""
-    try:
-        payload = client.request_json(
-            "GET",
-            f"/api/books/{book_id}",
-        )
-    except YuqueHttpError as exc:
-        # A deployment may simply not expose this detail route. Authentication,
-        # permission, and server failures must not be hidden as "unknown".
-        if exc.status_code in {404, 405}:
-            return None
-        raise
-
-    data = unwrap_data(payload)
-    return data if isinstance(data, dict) else None
-
-
-def get_book_id(
-    client: YuqueClient,
-    info: dict[str, Any],
-    *,
-    require_verified_namespace: bool = False,
-) -> int:
-    if info["type"] == "note":
-        raise YuqueError("笔记不需要 book_id")
-
-    payload = client.request_json(
-        "GET",
-        "/api/mine/books",
-        params={"limit": 1000},
-    )
-
-    books = payload.get("data") or []
-    slug_matches = [
-        book
-        for book in books
-        if isinstance(book, dict)
-        and book.get("slug") == info["book"]
-        and book.get("id") is not None
-    ]
-
-    if not slug_matches:
-        raise YuqueError(
-            f'当前账号可见知识库中找不到 slug={info["book"]}，'
-            "请检查账号权限或 YUQUE_SESSION"
-        )
-
-    requested_owner = str(info["user"]).strip().strip("/")
-    requested_namespace = f'{requested_owner}/{info["book"]}'
-
-    matched: list[dict[str, Any]] = []
-    unknown: list[dict[str, Any]] = []
-    mismatch: list[dict[str, Any]] = []
-
-    for book in slug_matches:
-        state = _book_identity_match(
-            book,
-            requested_owner,
-            requested_namespace,
-        )
-        if state in {"exact", "owner"}:
-            matched.append(book)
-        elif state == "unknown":
-            unknown.append(book)
-        else:
-            mismatch.append(book)
-
-    if len(matched) == 1:
-        return int(matched[0]["id"])
-
-    if len(matched) > 1:
-        raise YuqueError(
-            "知识库 namespace/owner 匹配到多个候选，拒绝自动选择："
-            f"{requested_namespace}"
-        )
-
-    # When only one slug candidate exists but identity metadata is absent,
-    # read-only operations may use it as a compatibility fallback. Writes
-    # must first obtain richer metadata and prove the URL namespace/owner.
-    if len(slug_matches) == 1 and len(unknown) == 1:
-        candidate = unknown[0]
-        candidate_id = int(candidate["id"])
-
-        if not require_verified_namespace:
-            return candidate_id
-
-        detail = _fetch_book_detail(client, candidate_id)
-        if detail is not None:
-            detail_state = _book_identity_match(
-                detail,
-                requested_owner,
-                requested_namespace,
-            )
-            if detail_state in {"exact", "owner"}:
-                return candidate_id
-            if detail_state == "mismatch":
-                namespaces, owners = _book_identity_candidates(detail)
-                observed = sorted(namespaces or owners)
-                raise YuqueError(
-                    "知识库 slug 匹配，但 URL namespace 与知识库详情不一致："
-                    f"requested={requested_namespace}, observed={observed}"
-                )
-
-        raise YuqueError(
-            "写操作拒绝仅凭唯一 slug 选择知识库："
-            f"无法验证 URL namespace={requested_namespace}。"
-            "请确认当前语雀实例的知识库接口能返回 namespace/owner 元数据"
-        )
-
-    if len(slug_matches) == 1 and mismatch:
-        namespaces, owners = _book_identity_candidates(mismatch[0])
-        observed = sorted(namespaces or owners)
-        raise YuqueError(
-            "知识库 slug 匹配，但 URL namespace 与服务端知识库归属不一致："
-            f"requested={requested_namespace}, observed={observed}"
-        )
-
-    raise YuqueError(
-        "存在多个相同 slug 的知识库，且无法唯一匹配 URL namespace；"
-        f"拒绝按列表顺序选择。requested={requested_namespace}"
-    )
-
-
-
 def get_doc_data(
     client: YuqueClient,
     info: dict[str, Any],
@@ -939,134 +592,9 @@ def get_doc_data(
     return data
 
 
-def _table_cells(row: dict[str, Any]) -> dict[str, Any]:
-    # data 可能是 JSON 字符串，字段顺序变化不代表单元格有改动
-    cells = row.get("data")
-    if isinstance(cells, str):
-        try:
-            cells = json.loads(cells)
-        except ValueError as exc:
-            raise YuqueError("数据表记录 data 不是有效 JSON") from exc
-    if not isinstance(cells, dict):
-        raise YuqueError("数据表记录缺少有效单元格")
-    return cells
-
-
-def _table_records(client: YuqueClient, doc_id: int, limit: int) -> dict[str, Any]:
-    # 按原始页长度推进 offset，使用 UUID 去重，不依据当前视图或不足一页判断结束
-    records, users = {}, {}
-    offset = pages = 0
-    total = None
-    while True:
-        page = client.request_json(
-            "GET", "/api/tables/records",
-            params={"doc_id": doc_id, "limit": limit, "offset": offset},
-        )
-        pages += 1
-        batch = page.get("data")
-        if not isinstance(batch, list) or not isinstance(page.get("hasMore"), bool):
-            raise YuqueError(f"数据表第 {pages} 页记录或 hasMore 无效，无法确认完整性")
-        if page.get("total") is not None:
-            if total is not None and total != page["total"]:
-                raise YuqueError("数据表分页期间 total 发生变化，请重新读取")
-            total = page["total"]
-        before = len(records)
-        for row in batch:
-            uid = row.get("uuid") if isinstance(row, dict) else None
-            if not isinstance(uid, str) or not uid:
-                raise YuqueError(f"数据表第 {pages} 页缺少有效 UUID")
-            if uid in records:
-                previous = records[uid]
-                if (previous.get("sheet_id") != row.get("sheet_id")
-                        or _table_cells(previous) != _table_cells(row)):
-                    raise YuqueError("数据表重复 UUID 内容冲突，请重新读取")
-            records[uid] = row
-        for user in page.get("users") or []:
-            users[user["id"]] = user
-        offset += len(batch)
-        if before == len(records) and (batch or page["hasMore"]):
-            raise YuqueError(f"数据表第 {pages} 页没有新增记录，分页未前进")
-        if not page["hasMore"]:
-            if total is not None and total != len(records):
-                raise YuqueError("数据表去重后的记录数与 total 不符")
-            return {"records": list(records.values()), "users": list(users.values()),
-                    "pages": pages, "hasMore": page["hasMore"]}
-
-
-def _table_value(column: dict[str, Any], cell: Any) -> Any:
-    # 选项 ID 仅在当前列有效，未知值和链接保留原结构
-    value = cell.get("value", cell) if isinstance(cell, dict) else cell
-    kind = column["type"]
-    if kind in ("select", "multiSelect"):
-        choices = {str(o["id"]): o["value"] for o in column.get("options") or []}
-        if isinstance(value, list):
-            return [choices.get(str(item), item) for item in value]
-        return choices.get(str(value), value)
-    if kind == "date" and isinstance(value, dict):
-        return value.get("text") or value
-    if kind == "mention" and isinstance(value, list):
-        return [(item.get("name") or item) if isinstance(item, dict) else item for item in value]
-    return value
-
-
-_RECORD_METADATA = {"createdAt", "updatedAt", "userId", "modifierId"}
-
-
-class _UnknownColumnError(YuqueError):
-    """记录中出现当前表结构未声明的列"""
-
-
-def _decode_table(schema: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    # 各工作表独立核对列 ID，排除记录自带的系统字段
-    sheets = {sheet["id"]: sheet for sheet in schema["sheet"]}
-    if not sheets or len(sheets) != len(schema["sheet"]):
-        raise YuqueError("工作表为空或 ID 重复")
-    known = {key: _RECORD_METADATA | {col["id"] for col in sheet["columns"]}
-             for key, sheet in sheets.items()}
-    ids = {key: set() for key in sheets}
-    rows = []
-    for row in result["records"]:
-        key = row.get("sheet_id")
-        if key not in sheets:
-            raise YuqueError("记录所属工作表与表结构不一致")
-        ids[key].add(row["uuid"])
-        cells = _table_cells(row)
-        if not cells.keys() <= known[key]:
-            raise _UnknownColumnError("记录包含未知列，无法确认字段完整性，请重新读取")
-        fields = {}
-        for col in sheets[key]["columns"]:
-            name = col["name"]
-            if name in fields:
-                name += f" ({col['id']})"
-            fields[name] = _table_value(col, cells.get(col["id"]))
-        rows.append({"sheet_id": key, "uuid": row["uuid"], "fields": fields})
-
-    stats = []
-    for key, sheet in sheets.items():
-        checked = False
-        # 筛选视图可能保留旧行号，只用未筛选的「全部数据」额外交叉核验
-        for view in sheet.get("views", {}).values():
-            if view.get("name") != "全部数据" or view.get("filter") or "rows" not in view:
-                continue
-            expected = {item["id"] for item in view["rows"]}
-            if expected != ids[key] or len(expected) != view.get("rowCount", len(expected)):
-                raise YuqueError("全部数据视图与记录 UUID 或行数不一致，请重新读取")
-            checked = True
-        stats.append({"sheet_id": key, "columns": len(sheet["columns"]),
-                      "records": len(ids[key]), "all_view_checked": checked})
-    return {**result, "schema": schema, "rows": rows, "sheets": stats}
-
-
-def _read_table(client: YuqueClient, doc_id: int, limit: int) -> dict[str, Any]:
-    params = {"doc_id": doc_id}
-    schema = client.request_json("GET", "/api/tables/table", params=params)["data"]
-    result = _table_records(client, doc_id, limit)
-    try:
-        return _decode_table(schema, result)
-    except _UnknownColumnError:
-        # 分页期间可能新增了列，只刷新一次表结构，按新结构从首行重新核验
-        schema = client.request_json("GET", "/api/tables/table", params=params)["data"]
-        return _decode_table(schema, result)
+def _read_client(origin: str) -> YuqueClient | ReadClient:
+    # 普通读取沿用原客户端，精简环境下只依赖标准库
+    return YuqueClient(origin) if requests is not None else ReadClient(origin)
 
 
 def read_url(
@@ -1075,7 +603,7 @@ def read_url(
     if page_size < 1:
         raise YuqueError("表格每页记录数必须大于零")
     info = parse_yuque_url(url)
-    client = YuqueClient(info["origin"])
+    client = _read_client(info["origin"])
 
     if info["type"] == "note":
         payload = client.request_json(
@@ -1117,6 +645,7 @@ def read_url(
 
     book_id = get_book_id(client, info)
     data = get_doc_data(client, info, book_id)
+    validate_read_identity(data, book_id, info["doc"])
 
     content = (
         data.get("content")
@@ -1302,7 +831,7 @@ def list_book(url: str) -> dict[str, Any]:
     if info["type"] not in {"book", "doc"}:
         raise YuqueError("请输入知识库 URL")
 
-    client = YuqueClient(info["origin"])
+    client = _read_client(info["origin"])
     book_id = get_book_id(client, info)
 
     page_size = 100
@@ -1535,7 +1064,7 @@ def toc_book(
     if info["type"] == "note":
         raise YuqueError("请输入知识库 URL")
 
-    client = YuqueClient(info["origin"])
+    client = _read_client(info["origin"])
     book_id = get_book_id(client, info)
     nodes = get_catalog_nodes(client, info, book_id)
 
@@ -2792,12 +2321,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     read_parser = subparsers.add_parser(
         "read",
-        help="读取文档、数据表或笔记，默认优先 Markdown",
+        help="读取文档、数据表或笔记，默认优先 Markdown，--out 也支持知识库",
     )
     read_parser.add_argument("url")
     read_parser.add_argument("--api", action="store_true", help="跳过 Markdown 导出，直接读取语雀 API")
     read_parser.add_argument("--page-size", type=int, default=500, help="数据表每页记录数，默认 500")
-    read_parser.add_argument(
+    read_output = read_parser.add_mutually_exclusive_group()
+    read_output.add_argument("--out", nargs="?", const="", metavar="DIR",
+                             help="保存原始文件并返回目录摘要，省略目录时创建私有临时目录")
+    read_output.add_argument(
         "--format",
         choices=["json", "text", "raw"],
         default="text",
@@ -2945,6 +2477,8 @@ def main() -> int:
             return 0
 
         if args.command == "read":
+            if args.out is not None:
+                return run_fetch(args.url, args.out, args.api, args.page_size)
             print_result(read_url(args.url, output_format=args.format, force_api=args.api,
                                   page_size=args.page_size), args.format)
             return 0

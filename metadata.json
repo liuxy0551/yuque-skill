@@ -1,0 +1,8 @@
+{
+  "name": "yuque-skill",
+  "description": "当用户需要搜索语雀内容，或提供语雀链接并需要读取、总结、提取、核对语雀文档、笔记、图片 OCR 与数据表完整记录，保存原始分页，创建、更新、发布语雀文档，或批量导出知识库文档为 Markdown 时使用。通过普通 `_yuque_session` 登录态访问语雀 Web API，目标实例直接从语雀 URL 识别；不依赖 VIP Token、官方 MCP、Playwright 或 Chromium。",
+  "author": "琉易",
+  "version": "1.1.0",
+  "tag": ["通用", "latest"],
+  "repository": "https://github.com/liuxy0551/yuque-skill"
+}
