@@ -461,6 +461,79 @@ def validate_read_identity(doc: dict[str, Any], book_id: int, slug: str) -> None
         raise YuqueError("返回的文档与请求链接不匹配")
 
 
+def draft_notice(doc: dict[str, Any]) -> dict[str, Any]:
+    """仅在有发布记录且语雀明确标记正文已修改时提示，版本号本身不代表有新草稿"""
+    if (doc.get("type") != "Doc" or doc.get("format") == "laketable"
+            or not (doc.get("published_at") or doc.get("first_published_at"))
+            or doc.get("content_modified") is not True):
+        return {}
+    return {
+        "has_unpublished_changes": True,
+        "notice": "当前读取的是已发布版本，另有更新的未发布草稿。可用 --draft 查看最新草稿。",
+    }
+
+
+def markdown_draft_notice(client: ReadClient, info: dict[str, Any]) -> dict[str, Any]:
+    """Markdown 不含发布状态，补查普通文档接口，不请求编辑页草稿"""
+    try:
+        book_id = get_book_id(client, info)
+        payload = client.request_json("GET", f'/api/docs/{info["doc"]}', params={"book_id": book_id})
+        doc = unwrap_data(payload)
+        validate_read_identity(doc, book_id, info["doc"])
+        return draft_notice(doc)
+    except (YuqueError, ValueError, TypeError, AttributeError):
+        # 部分分享链接只允许导出，状态查询失败仍保留已获取的 Markdown
+        return {}
+
+
+def should_read_draft(doc: dict[str, Any]) -> bool:
+    """只有普通文档明确未发布且阅读接口没有正文时才自动查看草稿"""
+    if doc.get("type") != "Doc" or doc.get("format") == "laketable":
+        return False
+    # 发布记录优先于状态值，缺少发布信息时不能仅凭空正文推断未发布
+    if doc.get("published_at") or doc.get("first_published_at"):
+        return False
+    status = doc.get("status")
+    if status is None:
+        if "published_at" not in doc:
+            return False
+    elif status not in (0, "0", "draft", "unpublished"):
+        return False
+    # 草稿字段不属于阅读版正文，不能阻止未发布文档进入草稿读取流程
+    fields = ("content", "body_html", "body", "body_asl")
+    return not any(str(doc.get(key) or "").strip() for key in fields)
+
+
+def read_draft(client: ReadClient, info: dict[str, Any], book_id: int | None = None) -> dict[str, Any]:
+    """只读获取编辑页已保存的草稿，过滤协作令牌和已发布正文"""
+    if info["type"] != "doc":
+        raise YuqueError("--draft 仅支持普通文档链接")
+    if book_id is None:
+        book_id = get_book_id(client, info)
+    payload = client.request_json(
+        "GET", f'/api/docs/{info["doc"]}', params={"book_id": book_id, "mode": "edit"},
+    )
+    doc = unwrap_data(payload)
+    validate_read_identity(doc, book_id, info["doc"])
+    if doc.get("type") != "Doc" or doc.get("format") == "laketable":
+        raise YuqueError("--draft 仅支持普通文档")
+
+    # 同一响应中的 body 和 body_asl 可能仍是发布版，不能用于补齐空草稿
+    version = doc.get("draft_version")
+    if type(version) is not int or version < 0:
+        raise YuqueError("编辑接口未返回有效的草稿版本")
+    fields = ("id", "book_id", "slug", "type", "format", "title", "title_draft",
+              "updated_at", "content_updated_at", "published_at", "status", "draft_version")
+    draft = {key: doc[key] for key in fields if key in doc}
+    for key in ("body_draft", "body_draft_asl"):
+        value = doc.get(key)
+        if isinstance(value, str) and value.strip():
+            draft[key] = value
+    if "body_draft" not in draft and "body_draft_asl" not in draft:
+        raise YuqueError(f"第 {version} 版草稿正文为空或不可见，请检查编辑权限")
+    return draft
+
+
 def _save_files(directory: Path, files: dict[str, Any], *, refresh_schema: bool = False):
     # 同一批文件全部写完并关闭后再发布，异常时自动清理临时文件
     with tempfile.TemporaryDirectory(dir=directory, prefix=".yuque-") as tmp:
@@ -659,12 +732,23 @@ def save_images(directory, data):
     return len(parser.images)
 
 
-def fetch(url: str, directory: Path, force_api: bool = False, limit: int = 500):
+def _save_draft(directory: Path, doc: dict[str, Any]) -> dict[str, Any]:
+    """显式读取和自动回退共用同一种草稿文件格式"""
+    save(directory, "document.json", {"data": doc})
+    # 编辑页 HTML 使用 img 标签，图片卡片和已有 OCR 在 Lake 原文里
+    images = save_images(directory, {"content": doc.get("body_draft_asl") or doc.get("body_draft")})
+    return {"mode": "draft", "id": doc.get("id"), "title": doc.get("title_draft") or doc.get("title"),
+            "draft_version": doc["draft_version"], "images": images}
+
+
+def fetch(url: str, directory: Path, force_api: bool = False, limit: int = 500, *, draft: bool = False):
     """兼容 yuque-reader 的文件名、原始 API 包装和摘要。"""
     if limit < 1:
         raise YuqueError("表格每页记录数必须大于零")
     info = parse_yuque_url(url)
     client = ReadClient(info["origin"])
+    if draft:
+        return _save_draft(directory, read_draft(client, info))
     if info["type"] == "note":
         payload = client.request_json("GET", f'/api/notes/{info["doc"]}')
         save(directory, "note.json", payload)
@@ -673,7 +757,7 @@ def fetch(url: str, directory: Path, force_api: bool = False, limit: int = 500):
         body = client.read_markdown(info["url"], raw=True)
         if body is not None:
             save(directory, "document.md", body)
-            return {"mode": "markdown", "bytes": len(body)}
+            return {"mode": "markdown", "bytes": len(body), **markdown_draft_notice(client, info)}
 
     bid = get_book_id(client, info)
     if info["type"] == "book":
@@ -684,10 +768,12 @@ def fetch(url: str, directory: Path, force_api: bool = False, limit: int = 500):
     payload = client.request_json("GET", f'/api/docs/{info["doc"]}', params={"book_id": bid})
     doc = payload["data"]
     validate_read_identity(doc, bid, info["doc"])
+    if should_read_draft(doc):
+        return _save_draft(directory, read_draft(client, info, bid))
     save(directory, "document.json", payload)
     meta = {k: doc.get(k) for k in ("id", "title", "type", "format", "word_count", "updated_at")}
     if doc.get("type") != "Table" and doc.get("format") != "laketable":
-        return {"mode": "document", **meta, "images": save_images(directory, doc)}
+        return {"mode": "document", **meta, "images": save_images(directory, doc), **draft_notice(doc)}
 
     # 通过分页和结构校验后才输出合并记录，保留季度报告需要的 data 和 hasMore
     table = _read_table(client, doc["id"], limit, directory)
@@ -710,16 +796,18 @@ def output_directory(out):
     return directory
 
 
-def run_fetch(url, out, force_api, limit):
+def run_fetch(url, out, force_api, limit, *, draft=False):
     directory = None
     try:
         directory = output_directory(out)
-        summary = fetch(url, directory, force_api, limit)
+        summary = fetch(url, directory, force_api, limit, draft=draft)
     except (YuqueError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         message = str(exc) if isinstance(exc, YuqueError) else f"文件或响应格式异常（{type(exc).__name__}）"
         suffix = f"，已获取的文件位于 {directory}" if directory else ""
         print(f"读取未完成，{message}{suffix}", file=sys.stderr)
         return 1
+    if summary.get("notice"):
+        print(summary["notice"], file=sys.stderr)
     print(json.dumps({"directory": str(directory), **summary}, ensure_ascii=False))
     return 0
 
@@ -728,10 +816,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
     parser.add_argument("--api", action="store_true", help="跳过 Markdown，直接获取文档或表格 API")
+    parser.add_argument("--draft", action="store_true", help="只读获取普通文档最新保存的草稿")
     parser.add_argument("--page-size", type=int, default=500, help="表格每页请求记录数")
     parser.add_argument("--out", metavar="DIR", help="新目录或私有空目录，默认使用临时目录")
     args = parser.parse_args()
-    return run_fetch(args.url, args.out, args.api, args.page_size)
+    return run_fetch(args.url, args.out, args.api, args.page_size, draft=args.draft)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import re
 import secrets
@@ -29,7 +28,8 @@ if sys.path[:1] != [str(Path(__file__).resolve().parent)]:
 from yuque_fetch import (
     MARKDOWN_OPTIONS, ReadClient, YuqueError, YuqueHttpError,
     _normalize_yuque_origin, _read_table, clean_url, decode_markdown, get_book_id,
-    get_session_value, parse_yuque_url, run_fetch, same_origin, unwrap_data, validate_read_identity,
+    draft_notice, get_session_value, markdown_draft_notice, parse_yuque_url, read_draft, run_fetch, same_origin,
+    should_read_draft, unwrap_data, validate_read_identity,
 )
 
 
@@ -39,41 +39,57 @@ DEFAULT_TIMEOUT = 30
 class TextExtractor(HTMLParser):
     BLOCK_TAGS = {
         "h1", "h2", "h3", "h4", "h5", "h6",
-        "p", "li", "tr", "table", "blockquote", "div", "pre",
+        "p", "li", "tr", "table", "blockquote", "div",
     }
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self.blocks: list[str] = []
+        self.in_pre = False
+
+    def _flush_block(self) -> None:
+        # HTMLParser 已解码一次实体，代码块保留原始缩进、空行和字面量
+        value = "".join(self.parts)
+        self.parts.clear()
+        if self.in_pre:
+            if value:
+                self.blocks.append(value)
+        else:
+            self.blocks.extend(line.strip() for line in value.splitlines() if line.strip())
 
     def handle_starttag(
         self,
         tag: str,
         attrs: list[tuple[str, str | None]],
     ) -> None:
-        if tag == "br":
+        if tag == "pre":
+            self._flush_block()
+            self.in_pre = True
+        elif tag == "br":
             self.parts.append("\n")
-        elif tag == "card":
-            attrs_dict = dict(attrs)
-            if attrs_dict.get("name") == "image":
-                self.parts.append("\n[图片]\n")
+        elif tag == "img" or (tag == "card" and dict(attrs).get("name") == "image"):
+            self.parts.append("\n[图片]\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self.BLOCK_TAGS:
+        if tag == "pre":
+            self._flush_block()
+            self.in_pre = False
+        elif tag in self.BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
         self.parts.append(data)
 
     def text(self) -> str:
-        value = html.unescape("".join(self.parts))
-        lines = [line.strip() for line in value.splitlines()]
-        return "\n".join(line for line in lines if line)
+        self._flush_block()
+        return "\n".join(self.blocks)
 
 
 def html_to_text(value: str) -> str:
     parser = TextExtractor()
     parser.feed(value or "")
+    parser.close()
     return parser.text()
 
 
@@ -597,12 +613,32 @@ def _read_client(origin: str) -> YuqueClient | ReadClient:
     return YuqueClient(origin) if requests is not None else ReadClient(origin)
 
 
+def _draft_result(info: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """统一标明草稿来源和版本，避免与发布版正文混淆"""
+    content = data.get("body_draft", "")
+    lake = data.get("body_draft_asl", "")
+    return {
+        "type": "doc", "url": info["url"], "source": "draft",
+        "id": data.get("id"), "book_id": data.get("book_id"), "slug": data.get("slug"),
+        "title": data.get("title_draft") or data.get("title"),
+        "updated_at": data.get("updated_at"), "published_at": data.get("published_at"),
+        "draft_version": data["draft_version"],
+        "content_html": content, "content_lake": lake,
+        "content_available": bool(content), "lake_body_available": bool(lake),
+        "content_state": "html" if content else "lake_only",
+        "text": html_to_text(content), "raw": data,
+    }
+
+
 def read_url(
     url: str, *, output_format: str = "json", force_api: bool = False, page_size: int = 500,
+    draft: bool = False,
 ) -> dict[str, Any]:
     if page_size < 1:
         raise YuqueError("表格每页记录数必须大于零")
     info = parse_yuque_url(url)
+    if draft:
+        return _draft_result(info, read_draft(ReadClient(info["origin"]), info))
     client = _read_client(info["origin"])
 
     if info["type"] == "note":
@@ -636,16 +672,18 @@ def read_url(
     if info["type"] == "book":
         raise YuqueError("知识库链接请使用 list 子命令")
 
-    # 仅默认阅读走快捷路径，JSON 和 raw 仍取文档 API 原始响应
+    # 默认保留 Markdown 导出原文，另查发布状态以提示未发布修改
     if output_format == "text" and not force_api:
         markdown = client.read_markdown(info["url"])
         if markdown is not None:
             return {"type": "doc", "url": info["url"], "content_state": "markdown",
-                    "content_available": True, "text": markdown}
+                    "content_available": True, "text": markdown, **markdown_draft_notice(client, info)}
 
     book_id = get_book_id(client, info)
     data = get_doc_data(client, info, book_id)
     validate_read_identity(data, book_id, info["doc"])
+    if should_read_draft(data):
+        return _draft_result(info, read_draft(ReadClient(info["origin"]), info, book_id))
 
     content = (
         data.get("content")
@@ -653,11 +691,8 @@ def read_url(
         or data.get("body")
         or ""
     )
-    lake_body = (
-        data.get("body_draft_asl")
-        or data.get("body_asl")
-        or ""
-    )
+    # 草稿由 _draft_result 单独处理，普通读取缺少发布版正文时也不借用草稿
+    lake_body = data.get("body_asl") or ""
 
     table = None
     if output_format != "raw" and (data.get("type") == "Table" or data.get("format") == "laketable"):
@@ -693,6 +728,7 @@ def read_url(
         "content_state": content_state,
         "text": html_to_text(content) if table is None else "",
         "raw": data,
+        **draft_notice(data),
     }
     if table is not None:
         result["table"] = table
@@ -2203,7 +2239,9 @@ def print_result(value: Any, format_name: str = "json") -> None:
                 return
             title = value.get("title") or ""
             meta = []
-            if value.get("content_state") == "table":
+            if value.get("source") == "draft":
+                meta.append(f'草稿版本：{value["draft_version"]}')
+            elif value.get("content_state") == "table":
                 table = value["table"]
                 meta.append(f'工作表：{len(table["sheets"])}，记录：{len(table["rows"])}，页数：{table["pages"]}')
             elif value.get("word_count") is not None:
@@ -2325,6 +2363,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     read_parser.add_argument("url")
     read_parser.add_argument("--api", action="store_true", help="跳过 Markdown 导出，直接读取语雀 API")
+    read_parser.add_argument("--draft", action="store_true", help="只读获取普通文档最新保存的草稿")
     read_parser.add_argument("--page-size", type=int, default=500, help="数据表每页记录数，默认 500")
     read_output = read_parser.add_mutually_exclusive_group()
     read_output.add_argument("--out", nargs="?", const="", metavar="DIR",
@@ -2478,9 +2517,13 @@ def main() -> int:
 
         if args.command == "read":
             if args.out is not None:
-                return run_fetch(args.url, args.out, args.api, args.page_size)
-            print_result(read_url(args.url, output_format=args.format, force_api=args.api,
-                                  page_size=args.page_size), args.format)
+                return run_fetch(args.url, args.out, args.api, args.page_size, draft=args.draft)
+            result = read_url(args.url, output_format=args.format, force_api=args.api,
+                              page_size=args.page_size, draft=args.draft)
+            # 提示与正文分流，避免重定向时写进 Markdown、原文或 JSON
+            if result.get("notice"):
+                print(result["notice"], file=sys.stderr)
+            print_result(result, args.format)
             return 0
 
         if args.command == "search":

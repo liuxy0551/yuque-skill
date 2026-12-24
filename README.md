@@ -70,8 +70,11 @@ python3 scripts/yuque.py search "https://your-team.yuque.com/team/book" "关键�
 ### 读取文档与目录
 
 ```bash
-# 优先获取 Markdown，导出不可用时自动回退文档 API。加 --api 可直接读取 API
+# 已发布文档有未发布修改时提示并返回发布版。未发布且正文为空时自动读取草稿
 python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/doc-slug"
+
+# 直接查看最新草稿（含已发布文档的后续修改），查看 HTML 和 Lake 原文可追加 --format json
+python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/doc-slug" --draft
 
 # JSON 保留文档元数据和原始内容，数据表另含 table.rows 和 table.records
 python3 scripts/yuque.py read "https://your-team.yuque.com/team/book/table-slug" --format json --page-size 500

@@ -810,13 +810,21 @@ class TestReadMarkdown(unittest.TestCase):
             content=b"## Title\n\n[link](url)\n",
         )
 
-    def test_default_cli_only_requests_same_origin_markdown(self):
+    def test_default_cli_keeps_markdown_and_checks_published_status(self):
+        self.client.request_json.side_effect = [
+            {"data": [{"slug": "book", "id": 1, "namespace": "team/book"}]},
+            {"data": {"type": "Doc", "published_at": "2026-12-01", "content_modified": True}},
+        ]
         with patch.object(yuque, "YuqueClient", return_value=self.client), \
              patch.object(yuque.sys, "argv", ["yuque", "read", self.url + "/?x=1#view:a"]), \
+             patch("sys.stderr", new_callable=io.StringIO) as err, \
              patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertEqual(yuque.main(), 0)
         self.assertEqual(out.getvalue(), "## Title\n\n[link](url)\n")
-        self.client.request_json.assert_not_called()
+        self.assertIn("未发布草稿", err.getvalue())
+        self.assertIn("--draft", err.getvalue())
+        self.assertEqual(self.client.request_json.call_count, 2)
+        self.client.request_json.assert_called_with("GET", "/api/docs/doc", params={"book_id": 1})
         self.client.session.get.assert_called_once_with(
             self.url + "/markdown", timeout=yuque.DEFAULT_TIMEOUT, allow_redirects=False,
             params={"attachment": "true", "latexcode": "true", "anchor": "false",
@@ -826,14 +834,15 @@ class TestReadMarkdown(unittest.TestCase):
             self.client.read_markdown("https://other.yuque.com/team/book/doc")
         self.client.session.get.assert_called_once()
 
-    def test_json_markdown_is_returned_without_api_fallback(self):
+    def test_json_markdown_is_preserved_when_status_unavailable(self):
+        self.client.request_json.side_effect = yuque.YuqueHttpError(403, "无权限")
         for body in (b'{"a": 2}\n', b'["a","b"]', b'{"code":200,"message":"ok"}',
                      b'{"date":"2026-12-22","info":100,"warn":7,"error":3}', b'{"error":3}'):
             with self.subTest(body=body), patch.object(yuque, "YuqueClient", return_value=self.client):
                 self.client.session.get.return_value.content = body
                 result = yuque.read_url(self.url, output_format="text")
                 self.assertEqual(result["text"], body.decode())
-                self.client.request_json.assert_not_called()
+                self.assertNotIn("notice", result)
 
     def test_invalid_export_falls_back_to_doc(self):
         for status, mime, content in [

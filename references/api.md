@@ -29,6 +29,20 @@ yuque_ctoken=...
 
 语雀前端自己的 AJAX middleware 也会将 `yuque_ctoken` 作为 `ctoken` 参数补进表单请求。
 
+## 只读获取普通文档草稿
+
+```http
+GET /api/docs/{slug}?book_id={book_id}&mode=edit
+```
+
+编辑页使用的 `mode=edit` 可随同源 GET 请求获取已保存的草稿。实测无需附带贡献者、点赞或浏览量等参数。普通 GET 可能只返回版本号，且 `word_count` 可能为 0。
+
+普通读取仅在文档明确未发布且正文为空时自动请求编辑接口，复用已解析的 `book_id`。有发布记录、发布状态不明、已有正文或属于数据表时不自动请求。显式 `--draft` 可直接请求普通文档的编辑接口。
+
+普通文档有 `published_at` 或 `first_published_at`，且普通文档接口返回 `content_modified=true` 时，提示已发布后仍有未发布修改。此时 `status` 可能为 0。不要仅依据 `draft_version`、`updated_at` 或 `status` 判断。Markdown 导出成功时也需补查普通文档接口，不为提示请求 `mode=edit`。
+
+从同一次响应的 `data` 中读取 `draft_version`、`body_draft`（HTML）、`body_draft_asl`（Lake）和可选的 `title_draft`。不回退到 `body`、`body_asl` 或 `content`。编辑响应可能带有 `collab.token` 等敏感字段，禁止直接输出或保存整包响应。
+
 ## 搜索 `/api/zsearch`
 
 语雀 Web 搜索页使用：

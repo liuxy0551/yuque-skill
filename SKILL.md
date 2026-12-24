@@ -27,6 +27,7 @@ python3 scripts/export_yuque_book.py --book-url <url> --out <dir>
 
 - 搜索 → `search`
 - 阅读正文 → `read`，保留原始数据或逐页核对 → `read "<url>" --out`，限定只读工具 → [yuque_fetch.py](scripts/yuque_fetch.py)
+- 未发布且正文为空 → 普通读取自动回退到草稿。指定查看编辑页最新草稿 → `read "<url>" --draft`
 - 列出知识库 → `list`
 - 目录树 → `toc`
 - 批量导出知识库 → `scripts/export_yuque_book.py`
@@ -189,6 +190,10 @@ python3 scripts/yuque.py read "<url>"
 
 默认优先读取 Markdown。导出失败、空正文、重定向、登录页或错误 JSON 会回退到文档 API。笔记直接走笔记接口。Markdown 可能不含文档标题、更新时间和图片 OCR，需要这些信息时读 JSON。内嵌链接不代表已取得关联文档或表格的内容。
 
+**普通读取发现更新的未发布草稿时，在回复中明确提醒用户「本次读取的是已发布版本，另有更新的未发布草稿。」** 继续按已发布正文回答，除非用户要求查看草稿。批量读取时注明涉及的文档。
+
+提示通过 stderr 输出，JSON 和文件摘要中同时包含 `has_unpublished_changes=true` 和 `notice`。Markdown 导出成功后会补查普通文档接口，状态检查失败仍返回原文。没有提示不能证明草稿与发布版一致。
+
 ```bash
 # 跳过导出，普通文档按原有纯文本方式读取
 python3 scripts/yuque.py read "<url>" --api
@@ -199,6 +204,23 @@ python3 scripts/yuque.py read "<url>" --format json
 # 仅取原始正文，数据表在此模式下只返回原始表定义
 python3 scripts/yuque.py read "<url>" --format raw
 ```
+
+### 读取最新草稿
+
+普通读取发现文档未发布且正文为空时，自动读取最新草稿，无需添加参数。`--api`、`--format json`、`--format raw`、`--out` 和独立只读脚本同样支持自动回退。已发布文档即使正文为空也不会自动读取草稿。
+
+用户指定查看草稿或编辑页内容时，可用 `--draft` 跳过 Markdown 和普通文档接口，直接获取草稿。
+
+```bash
+python3 scripts/yuque.py read "<url>" --draft
+python3 scripts/yuque.py read "<url>" --draft --format json
+python3 scripts/yuque_fetch.py "<url>" --draft
+```
+
+只读获取服务端最近保存的普通文档草稿，不含编辑器尚未同步的改动。需要当前账号有权读取草稿。无权限、草稿版本无效或两个草稿正文均为空时报告失败，不以发布版替代。
+
+- 文本显示草稿版本和从 HTML 提取的正文。核对排版、表格、链接、图片或代码时，用 JSON 中的 `content_html`（`raw.body_draft`）和 `content_lake`（`raw.body_draft_asl`）。仅返回 Lake 时用 `--format raw` 获取原文。
+- 自动回退与显式读取均在 JSON 中标记 `source=draft`，`--out` 和独立脚本按 `mode=draft` 保存。草稿的 JSON 和文件只保留正文及必要元数据，过滤协作凭据。不要根据已发布字数或仅凭 `draft_version` 判断草稿正文是否存在。
 
 ### 保存原始数据和只读运行
 
@@ -219,6 +241,7 @@ python3 scripts/yuque_fetch.py "<url>" --api --page-size 500
 |---|---|
 | markdown | `document.md` 为导出原文，首个章节名可能与原始文档标题不同 |
 | document | `document.json` 为完整 API 响应，标题和更新时间读取 `.data`，正文优先读取 `.data.content` |
+| draft | `document.json` 中读取 `.data.draft_version`、`.data.body_draft` 和 `.data.body_draft_asl`，图片卡片另存 `images.json` |
 | table | `document.json`、`table.json`、`page-N.json`、`records.json` 和 `rows.json`，具体字段见下文 |
 | book | `book.json` 为目录接口前 100 项的原始响应，更多文档使用 `list`，目录树使用 `toc` |
 | note | `note.json` 为完整笔记响应 |
